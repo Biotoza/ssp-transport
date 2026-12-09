@@ -137,28 +137,74 @@ class MoshTransport(
     private var sendJob: Job? = null
 
     /**
+     * hd9.3: which path ended the session. Recorded on the transport itself so
+     * the host can name the cause in the death banner instead of guessing from
+     * the tail of the log trace (INC-2026-11-15: the trace was EMPTY because
+     * the transport had been recreated and died on its first socket call, and
+     * the banner fell back to the meaningless "transport declared dead").
+     *
+     * [START_FAILURE] and [RECEIVE_EXCEPTION] are the two emergency paths that
+     * used to kill a live session on a network outage. They are no longer
+     * death paths at all (both now retry with backoff — silence never kills,
+     * guarantee d21f2c2), but the names stay so an old journal entry or a
+     * future re-introduction is still readable.
+     */
+    enum class DeathCause(val wire: String) {
+        START_FAILURE("start-failure"),
+        RECEIVE_EXCEPTION("receive-exception"),
+        PROBE_DEAD("probe-dead"),
+        SKIP_STORM("skip-storm"),
+    }
+
+    /** Set exactly once, at the moment a verified verdict ends the session. */
+    @Volatile
+    var deathCause: DeathCause? = null
+        private set
+
+    /**
      * Start the transport: opens UDP socket on IO thread, begins receive and send loops.
      */
     fun start(scope: CoroutineScope) {
         scope.launch(Dispatchers.IO) {
             if (closed) return@launch
-            try {
-                connection = MoshConnection(serverIp, port, crypto, socketProvider)
-                logger.d(TAG, "UDP socket connected to $serverIp:$port")
-                // Start the silence clock at connect, not at first packet. The
-                // stall/rebind/escalation block is gated on lastReceiveTimeMs > 0,
-                // so a session that never hears back at all — server gone, port
-                // blocked, wrong host after a move — used to skip it entirely: no
-                // rebinds, no stall age, no escalation, just retransmits forever.
-                // That is the same "stuck retrying" the user reports, in the
-                // never-connected case. Device-verified with mosh-fault-rig.py:
-                // the replacement session sent 50+ retransmits and 0 rebinds.
-                lastReceiveTimeMs = System.currentTimeMillis()
-            } catch (e: Exception) {
-                logger.e(TAG, "Failed to create UDP connection", e)
-                onDisconnect?.invoke(false)
-                return@launch
+            // hd9.3: creating the UDP socket used to be a DEATH path — one
+            // failed DatagramSocket (no route, airplane mode, a WAN that died
+            // while the process was restarted and the session was being
+            // restored) called onDisconnect(false) immediately, before a single
+            // log line existed. That is exactly the incident of 2026-11-15: a
+            // banner saying "transport declared dead" over an EMPTY trace
+            // (INC-2026-11-15 §4, path "a"). Creating a socket is not evidence
+            // about the server, so it must never decide the session is over:
+            // retry with backoff and let the session wait for the network,
+            // like every other silence in this transport (guarantee d21f2c2).
+            var attempt = 0
+            while (!closed && connection == null) {
+                try {
+                    connection = MoshConnection(serverIp, port, crypto, socketProvider)
+                    logger.d(TAG, "UDP socket connected to $serverIp:$port")
+                    // Start the silence clock at connect, not at first packet. The
+                    // stall/rebind/escalation block is gated on lastReceiveTimeMs > 0,
+                    // so a session that never hears back at all — server gone, port
+                    // blocked, wrong host after a move — used to skip it entirely: no
+                    // rebinds, no stall age, no escalation, just retransmits forever.
+                    // That is the same "stuck retrying" the user reports, in the
+                    // never-connected case. Device-verified with mosh-fault-rig.py:
+                    // the replacement session sent 50+ retransmits and 0 rebinds.
+                    lastReceiveTimeMs = System.currentTimeMillis()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    attempt++
+                    logger.e(
+                        TAG,
+                        "Failed to create UDP connection (attempt $attempt) — retrying, " +
+                            "the session stays alive while the network is away",
+                        e,
+                    )
+                    delay(startRetryDelayMs(attempt))
+                }
             }
+            if (closed || connection == null) return@launch
             // Send initial resize — mosh-server waits for a client state change
             // (newNum > 0) before releasing the child shell process
             userStream.pushResize(initialCols, initialRows)
@@ -202,41 +248,59 @@ class MoshTransport(
     }
 
     private suspend fun receiveLoop() {
-        try {
-            while (!closed) {
-                val conn = connection ?: break
-                val instruction = try {
-                    conn.receiveInstruction(RECV_TIMEOUT_MS)
-                } catch (_: CancellationException) {
-                    throw CancellationException()
-                } catch (e: Exception) {
-                    if (!closed) logger.e(TAG, "Receive error: ${e.message}")
-                    // Back off before retrying. receiveInstruction returns null
-                    // on a normal timeout, so reaching here means a real socket
-                    // error; without a pause a persistently-bad socket becomes a
-                    // CPU/log hot-loop (the "Socket is closed" flood in #421),
-                    // and delay() is also the loop's only suspension point, so it
-                    // is what lets cooperative cancellation actually take effect.
-                    delay(RECV_TIMEOUT_MS.toLong())
-                    continue
-                }
+        // hd9.3: no path out of the receive loop kills the session any more.
+        // An exception raised OUTSIDE the inner per-receive catch (a socket
+        // that closed under us, a decoder/state bug, an OOM-adjacent failure)
+        // used to call onDisconnect(false) — which, during a network outage,
+        // ended a session whose server was perfectly alive (INC-2026-11-15 §4,
+        // path "b"). A receive error says something about the socket, never
+        // about the server; the only server verdict this transport accepts is
+        // the out-of-band probe. So: log, back off, keep looping — the session
+        // waits for the network (guarantee d21f2c2).
+        var consecutiveFailures = 0
+        while (!closed) {
+            try {
+                while (!closed) {
+                    val conn = connection
+                    if (conn == null) {
+                        // Start() is still retrying the socket; nothing to read yet.
+                        delay(RECV_TIMEOUT_MS.toLong())
+                        continue
+                    }
+                    val instruction = try {
+                        conn.receiveInstruction(RECV_TIMEOUT_MS)
+                    } catch (_: CancellationException) {
+                        throw CancellationException()
+                    } catch (e: Exception) {
+                        if (!closed) logger.e(TAG, "Receive error: ${e.message}")
+                        // Back off before retrying. receiveInstruction returns null
+                        // on a normal timeout, so reaching here means a real socket
+                        // error; without a pause a persistently-bad socket becomes a
+                        // CPU/log hot-loop (the "Socket is closed" flood in #421),
+                        // and delay() is also the loop's only suspension point, so it
+                        // is what lets cooperative cancellation actually take effect.
+                        delay(RECV_TIMEOUT_MS.toLong())
+                        continue
+                    }
 
-                if (instruction == null) continue // timeout
-                lastReceiveTimeMs = System.currentTimeMillis()
-                rebindsSinceReceive = 0 // contact restored — start the #421 count over
-                _stallSeconds.value = null
-                processInstruction(instruction)
-            }
-        } catch (_: CancellationException) {
-            // normal shutdown
-        } catch (e: Exception) {
-            if (!closed) {
-                logger.e(TAG, "Receive loop failed", e)
-                onDisconnect?.invoke(false)
-                // A fatal receive error means the transport is dead — stop the
-                // send loop (which would otherwise keep retransmitting as a
-                // zombie) and clear the stall banner (#421).
-                close()
+                    if (instruction == null) continue // timeout
+                    consecutiveFailures = 0
+                    lastReceiveTimeMs = System.currentTimeMillis()
+                    rebindsSinceReceive = 0 // contact restored — start the #421 count over
+                    _stallSeconds.value = null
+                    processInstruction(instruction)
+                }
+            } catch (e: CancellationException) {
+                throw e // normal shutdown
+            } catch (e: Exception) {
+                if (closed) break
+                consecutiveFailures++
+                logger.e(
+                    TAG,
+                    "Receive loop error (x$consecutiveFailures) — retrying, the session stays alive",
+                    e,
+                )
+                delay(minOf(RECV_RETRY_MAX_MS, RECV_TIMEOUT_MS.toLong() * 4L * consecutiveFailures))
             }
         }
     }
@@ -394,18 +458,24 @@ class MoshTransport(
                     // Unknown (SSH unreachable) means keep waiting: the #92
                     // guarantee is now structural, not a guess from a sensor.
                     val noProgressAge = if (lastProgressTimeMs == 0L) 0L else now - lastProgressTimeMs
-                    if (shouldDeclareDead(
-                            recvAge,
-                            rebindsSinceReceive,
-                            serverSessionDead,
-                            noProgressAge,
-                            skipsSinceProgress,
-                        )
-                    ) {
+                    val verdict = deathVerdict(
+                        recvAgeMs = recvAge,
+                        rebindsSinceReceive = rebindsSinceReceive,
+                        serverSessionDead = serverSessionDead,
+                        noProgressMs = noProgressAge,
+                        skipsSinceProgress = skipsSinceProgress,
+                    )
+                    if (verdict != null) {
+                        // hd9.3: record WHICH path fired on the transport, so the
+                        // death banner names it even when the log trace is empty
+                        // (the 2026-11-15 banner said only "transport declared
+                        // dead" because the trace had no lines at all).
+                        deathCause = verdict
                         logger.e(
                             TAG,
-                            "No packets for ${recvAge}ms across $rebindsSinceReceive rebinds " +
-                                "while the network is up — declaring the session dead (#421)",
+                            "Session declared dead (#421): path=${verdict.wire} — " +
+                                "no packets for ${recvAge}ms across $rebindsSinceReceive rebinds, " +
+                                "skips=$skipsSinceProgress, noProgress=${noProgressAge}ms",
                         )
                         close()
                         onDisconnect?.invoke(false)
@@ -544,31 +614,56 @@ class MoshTransport(
             serverSessionDead: (() -> Boolean?)? = null,
             noProgressMs: Long = 0L,
             skipsSinceProgress: Int = 0,
-        ): Boolean =
-            (
-                recvAgeMs > DEAD_SESSION_MS &&
-                    rebindsSinceReceive >= MIN_REBINDS_BEFORE_DEAD &&
-                    serverSessionDead?.invoke() == true
-                ) ||
-                // #421 second failure mode: packets keep ARRIVING but none
-                // can be used. The server bases every diff on a state we do
-                // not have, we skip them all, and the silence-based test
-                // above never fires because the receive stream looks
-                // perfectly healthy. Observed in a reporter's log: 90
-                // seconds of nothing but skips, no recovery, no reconnect.
-                //
-                // Gated on skips rather than elapsed time alone, because an
-                // IDLE session also makes no progress — and killing those is
-                // the #92 regression. A session nobody is using produces no
-                // skips at all; only a server actively sending diffs we
-                // cannot apply does. Packets arriving are themselves proof
-                // the server session is alive, so no probe verdict gates
-                // this branch — a wedged session is dead however the
-                // connectivity sensor labels the network.
-                (
-                    skipsSinceProgress >= MIN_SKIPS_BEFORE_DEAD &&
-                        noProgressMs > NO_PROGRESS_DEAD_MS
-                    )
+        ): Boolean = deathVerdict(
+            recvAgeMs = recvAgeMs,
+            rebindsSinceReceive = rebindsSinceReceive,
+            serverSessionDead = serverSessionDead,
+            noProgressMs = noProgressMs,
+            skipsSinceProgress = skipsSinceProgress,
+        ) != null
+
+        /**
+         * hd9.3: the same policy as [shouldDeclareDead], but returning the path
+         * that fired instead of a bare boolean. The transport records it as
+         * [deathCause] so the host can put the real cause in
+         * `SessionDeathInfo` rather than deriving one from the log tail — the
+         * 2026-11-15 banner had an empty trace and showed a meaningless
+         * placeholder. `null` = keep waiting (never a death on silence alone).
+         */
+        fun deathVerdict(
+            recvAgeMs: Long,
+            rebindsSinceReceive: Int,
+            serverSessionDead: (() -> Boolean?)? = null,
+            noProgressMs: Long = 0L,
+            skipsSinceProgress: Int = 0,
+        ): DeathCause? = when {
+            // (1) Silence + repeated unanswered rebinds + a VERIFIED dead server.
+            recvAgeMs > DEAD_SESSION_MS &&
+                rebindsSinceReceive >= MIN_REBINDS_BEFORE_DEAD &&
+                serverSessionDead?.invoke() == true -> DeathCause.PROBE_DEAD
+            // (2) Packets keep ARRIVING but none can be used (see the long note
+            //     on the second failure mode below). No probe gates this one:
+            //     arriving packets are themselves proof the server lives, so a
+            //     wedged session is dead however the network is labelled.
+            skipsSinceProgress >= MIN_SKIPS_BEFORE_DEAD &&
+                noProgressMs > NO_PROGRESS_DEAD_MS -> DeathCause.SKIP_STORM
+            else -> null
+        }
+
+        /**
+         * hd9.3: backoff for the socket-creation retry in [start]. Starts at
+         * 250 ms and doubles to a 10 s ceiling — a phone that comes back from
+         * airplane mode should reconnect promptly, while a phone that stays
+         * offline for hours must not spin on socket calls.
+         */
+        fun startRetryDelayMs(attempt: Int): Long =
+            minOf(START_RETRY_MAX_MS, 250L shl minOf(maxOf(attempt - 1, 0), 6))
+
+        /** Ceiling for [startRetryDelayMs]. */
+        const val START_RETRY_MAX_MS = 10_000L
+
+        /** Ceiling for the receive-loop error backoff (hd9.3). */
+        const val RECV_RETRY_MAX_MS = 10_000L
         /**
          * State number mosh-server sends to announce shutdown after the
          * shell exits (uint64 max, i.e. -1). Upstream mosh
