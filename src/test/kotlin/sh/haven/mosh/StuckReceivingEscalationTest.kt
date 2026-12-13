@@ -134,4 +134,79 @@ class StuckReceivingEscalationTest {
             ),
         )
     }
+
+    /**
+     * A storm is a CONTINUOUS run of skips. The 2026-12-13 overnight kill:
+     * morning-network skips accumulated, then 6.7 h of total silence, then
+     * two more skips pushed the lifetime counter over the threshold and the
+     * session was executed the moment the path healed. A receive gap longer
+     * than [MoshTransport.STORM_BREAK_MS] must zero the accumulated guilt.
+     */
+    @Test
+    fun `a receive gap longer than the storm break ends the storm`() {
+        assertTrue(
+            "skips from a previous network episode must not survive a long gap",
+            MoshTransport.skipsAfterReceiveGap(
+                skipsSinceProgress = 8,
+                gapMs = MoshTransport.STORM_BREAK_MS + 1,
+            ) == 0,
+        )
+    }
+
+    /** The gap must EXCEED the break: exactly at the boundary the storm stands. */
+    @Test
+    fun `a receive gap within the storm break keeps the storm`() {
+        assertTrue(
+            "skips closer together than the break are one continuous storm",
+            MoshTransport.skipsAfterReceiveGap(
+                skipsSinceProgress = 8,
+                gapMs = MoshTransport.STORM_BREAK_MS - 1,
+            ) == 8,
+        )
+        assertTrue(
+            "a gap exactly at the break does not end the storm",
+            MoshTransport.skipsAfterReceiveGap(
+                skipsSinceProgress = 8,
+                gapMs = MoshTransport.STORM_BREAK_MS,
+            ) == 8,
+        )
+    }
+
+    /**
+     * The incident end-to-end: 8 morning skips + 6.7 h of silence (storm
+     * broken) + 2 afternoon skips. The verdict must be "keep waiting" — the
+     * session just survived an outage and its acks will rebase the server
+     * now that the path is back.
+     */
+    @Test
+    fun `skips separated by a long silence do not escalate to a verdict`() {
+        val afterSilence = MoshTransport.skipsAfterReceiveGap(8, gapMs = 6 * 3_600_000L + 43 * 60_000L)
+        val afternoonSkips = afterSilence + 2
+        assertFalse(
+            "skips from before the silence must not combine with new ones",
+            MoshTransport.shouldDeclareDead(
+                recvAgeMs = 0,
+                rebindsSinceReceive = 0,
+                noProgressMs = 6 * 3_600_000L + 43 * 60_000L,
+                skipsSinceProgress = afternoonSkips,
+            ),
+        )
+    }
+
+    /**
+     * The fix must not blunt the detector: a DENSE fresh storm after a gap —
+     * the server actively hammering us with unusable diffs — still escalates.
+     */
+    @Test
+    fun `a dense fresh storm after a gap still declares dead`() {
+        assertTrue(
+            "a continuous post-gap storm is a real wedge and must escalate",
+            MoshTransport.shouldDeclareDead(
+                recvAgeMs = 0,
+                rebindsSinceReceive = 0,
+                noProgressMs = MoshTransport.NO_PROGRESS_DEAD_MS + 1,
+                skipsSinceProgress = MoshTransport.MIN_SKIPS_BEFORE_DEAD,
+            ),
+        )
+    }
 }

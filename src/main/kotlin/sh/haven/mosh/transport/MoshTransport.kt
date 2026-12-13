@@ -285,9 +285,19 @@ class MoshTransport(
 
                     if (instruction == null) continue // timeout
                     consecutiveFailures = 0
+                    val prevReceive = lastReceiveTimeMs
                     lastReceiveTimeMs = System.currentTimeMillis()
                     rebindsSinceReceive = 0 // contact restored — start the #421 count over
                     _stallSeconds.value = null
+                    // #421: a skip storm is a CONTINUOUS run — a receive gap
+                    // longer than STORM_BREAK_MS ends it, so skips from a
+                    // previous network episode never combine with the current
+                    // one (2026-12-13: morning-network skips + 6.7 h silence +
+                    // two afternoon skips falsely escalated to a skip-storm
+                    // verdict and killed an overnight session that the
+                    // survival contract says must live).
+                    skipsSinceProgress =
+                        skipsAfterReceiveGap(skipsSinceProgress, lastReceiveTimeMs - prevReceive)
                     processInstruction(instruction)
                 }
             } catch (e: CancellationException) {
@@ -689,6 +699,24 @@ class MoshTransport(
          * the next exchange. A sustained run of them does not.
          */
         const val MIN_SKIPS_BEFORE_DEAD = 10
+
+        /**
+         * A receive gap longer than this ends a skip storm (#421): a storm
+         * is defined by the server actively talking, and keepalives arrive
+         * every ~3 s, so a minute without a packet means the episode is over
+         * and its skips must not accumulate against a later one. Observed
+         * 2026-12-13: morning-network skips + hours of silence + two
+         * afternoon skips falsely escalated to a skip-storm verdict and
+         * killed an overnight session the survival contract says must live.
+         */
+        const val STORM_BREAK_MS = 60_000L
+
+        /**
+         * Skips surviving a receive gap: a storm is a continuous run, so a
+         * gap longer than [STORM_BREAK_MS] zeroes the accumulated count.
+         */
+        fun skipsAfterReceiveGap(skipsSinceProgress: Int, gapMs: Long): Int =
+            if (gapMs > STORM_BREAK_MS) 0 else skipsSinceProgress
 
         /**
          * Log one in this many sends even when nothing changed, so an
