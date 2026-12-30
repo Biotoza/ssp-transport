@@ -8,6 +8,7 @@ import sh.haven.mosh.network.MoshConnection
 import sh.haven.mosh.network.UdpReceivedPacket
 import sh.haven.mosh.network.UdpSocketAdapter
 import sh.haven.mosh.network.UdpSocketProvider
+import sh.haven.mosh.transport.MoshTransport
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 
@@ -119,6 +120,46 @@ class RebindSocketTest {
         } finally {
             executor.shutdownNow()
         }
+    }
+    /** fix9: a skip storm in progress must suppress rebinding. The rebind
+     *  changes our source port, the server answers with a full retransmit
+     *  wheel, and the storm it feeds hits the death thresholds — the
+     *  recovery mechanism must not kill a session that is still receiving. */
+    @Test
+    fun `rebind is skipped while a skip storm is in progress`() {
+        assertFalse(
+            MoshTransport.shouldRebind(
+                recvAgeMs = 20_000L,
+                skipsSinceProgress = 3,
+                sinceLastRebindMs = 20_000L,
+            ),
+        )
+    }
+
+    /** fix9: silence without skips is the one case a rebind is FOR — a real
+     *  stall (IP roam) has no packets at all, so the counter stays at zero. */
+    @Test
+    fun `rebind fires on silence without skips`() {
+        assertTrue(
+            MoshTransport.shouldRebind(
+                recvAgeMs = 20_000L,
+                skipsSinceProgress = 0,
+                sinceLastRebindMs = 20_000L,
+            ),
+        )
+    }
+
+    /** The cadence floor is unchanged: no rebind storm tighter than
+     *  NETWORK_STALL_MS apart. */
+    @Test
+    fun `rebind respects the cadence floor`() {
+        assertFalse(
+            MoshTransport.shouldRebind(
+                recvAgeMs = 20_000L,
+                skipsSinceProgress = 0,
+                sinceLastRebindMs = 100L,
+            ),
+        )
     }
 }
 

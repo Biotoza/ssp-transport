@@ -444,8 +444,21 @@ class MoshTransport(
                     // one-shot rebind can itself land while the network is
                     // still down, so repeat every NETWORK_STALL_MS of
                     // continued silence until packets flow again.
-                    if (recvAge > NETWORK_STALL_MS &&
-                        now - lastRebindTimeMs >= NETWORK_STALL_MS
+                    //
+                    // fix9: NEVER rebind while a skip storm is in progress.
+                    // Skips mean packets ARE flowing — the session is not
+                    // stalled, the server is just diffing from a stale base.
+                    // Each rebind changes our source port, which makes the
+                    // server see a "new client" and wheel-burst its whole
+                    // retransmit queue at us (dkoppenh's #421 log: ~14/s),
+                    // feeding exactly the storm that then hits the death
+                    // thresholds. Live case 21.12: 7 rebinds fed 26 skips /
+                    // 120s no-progress → skip-storm death at 11:16:23.
+                    if (shouldRebind(
+                            recvAgeMs = recvAge,
+                            skipsSinceProgress = skipsSinceProgress,
+                            sinceLastRebindMs = now - lastRebindTimeMs,
+                        )
                     ) {
                         logger.d(TAG, "No packets for ${recvAge}ms, rebinding socket")
                         connection?.rebindSocket()
@@ -606,6 +619,23 @@ class MoshTransport(
         const val DEAD_SESSION_MS = 45_000L
         /** Rebinds that must go unanswered before [DEAD_SESSION_MS] can fire. */
         const val MIN_REBINDS_BEFORE_DEAD = 3
+
+        /**
+         * fix9: whether the socket should be rebound right now. Pure so the
+         * policy is testable without driving the send loop. The skip-storm
+         * gate is the point: rebinding while skips are accumulating changes
+         * our source port, the server answers with a full retransmit wheel,
+         * and the storm that follows hits the death thresholds — the rebind
+         * that was meant to RESCUE a stalled session ends up KILLING a
+         * receiving one (live 21.12.2026: 7 rebinds → 26 skips → skip-storm).
+         */
+        fun shouldRebind(
+            recvAgeMs: Long,
+            skipsSinceProgress: Int,
+            sinceLastRebindMs: Long,
+        ): Boolean = recvAgeMs > NETWORK_STALL_MS &&
+            skipsSinceProgress == 0 &&
+            sinceLastRebindMs >= NETWORK_STALL_MS
 
         /**
          * Whether a silent session should be given up on (#421). Silence by
